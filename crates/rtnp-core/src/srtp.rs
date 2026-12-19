@@ -291,16 +291,28 @@ impl RxState {
     }
 }
 
+/// Rollover state for one SSRC and when it last carried an authentic packet.
+#[derive(Debug, Clone, Copy)]
+struct Tracked {
+    state: RxState,
+    last_used: u64,
+}
+
 /// Receiver side: keys plus rollover state per SSRC.
 #[derive(Debug)]
 pub struct SrtpReceiver {
     master: MasterKey,
     keys: SessionKeys,
-    streams: HashMap<u32, RxState>,
+    streams: HashMap<u32, Tracked>,
+    /// Counts authentic packets; orders streams by when each was last heard.
+    clock: u64,
 }
 
 /// Cap on tracked SSRCs so unauthenticated traffic cannot grow the table (only authenticated
-/// packets create entries, and this bounds even those).
+/// packets create entries, and this bounds even those). When the table is full, a new stream
+/// takes the place of the one that has been silent longest: a long-running receiver sees far more
+/// streams than this over its life, and a stream without rollover state fails authentication as
+/// soon as its 16-bit sequence number wraps.
 const MAX_STREAMS: usize = 4096;
 
 impl SrtpReceiver {
@@ -309,6 +321,7 @@ impl SrtpReceiver {
             master: key.clone(),
             keys: key.session(),
             streams: HashMap::new(),
+            clock: 0,
         }
     }
 
@@ -325,16 +338,36 @@ impl SrtpReceiver {
         }
         let seq = u16::from_be_bytes([buf[2], buf[3]]);
         let ssrc = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
-        let state = self.streams.get(&ssrc).copied().unwrap_or_default();
+        let known = self.streams.get(&ssrc).map(|t| t.state);
+        let mut state = known.unwrap_or_default();
         let roc = state.guess_roc(seq);
         let len = self.keys.unprotect(buf, roc)?;
-        if self.streams.len() >= MAX_STREAMS && !self.streams.contains_key(&ssrc) {
-            return Some(len); // authenticated but untracked: no rollover state kept
+        if known.is_none() && self.streams.len() >= MAX_STREAMS {
+            self.evict_longest_silent();
         }
-        let mut st = state;
-        st.update(seq, roc);
-        self.streams.insert(ssrc, st);
+        state.update(seq, roc);
+        self.clock += 1;
+        self.streams.insert(
+            ssrc,
+            Tracked {
+                state,
+                last_used: self.clock,
+            },
+        );
         Some(len)
+    }
+
+    /// Drop the stream that has gone longest without an authentic packet. Runs only when a new
+    /// stream arrives at a full table, so the scan costs nothing per packet.
+    fn evict_longest_silent(&mut self) {
+        let oldest = self
+            .streams
+            .iter()
+            .min_by_key(|(_, t)| t.last_used)
+            .map(|(ssrc, _)| *ssrc);
+        if let Some(ssrc) = oldest {
+            self.streams.remove(&ssrc);
+        }
     }
 }
 
@@ -421,6 +454,71 @@ mod tests {
                 .expect("authentic across the wrap");
             assert_eq!(&buf[..got], &plain[..], "packet {n}");
         }
+    }
+
+    /// Protect packet `n` of a stream that started at `first_seq` and hand it to the receiver.
+    fn deliver(
+        rx: &mut SrtpReceiver,
+        keys: &SessionKeys,
+        ssrc: u32,
+        first_seq: u16,
+        n: u64,
+    ) -> Option<usize> {
+        let seq = (first_seq as u64 + n) as u16;
+        let plain = packet(seq, ssrc, &[0x55; 20]);
+        let mut buf = plain.clone();
+        buf.resize(plain.len() + TAG_LEN, 0);
+        let len = keys.protect(&mut buf, plain.len(), TxIndex::new(first_seq).roc(n));
+        rx.unprotect(&mut buf[..len])
+    }
+
+    // A receiver that runs for days sees more streams than the table holds. One that arrives
+    // after the table has filled must still be followed through its sequence rollover.
+    #[test]
+    fn a_stream_arriving_at_a_full_table_survives_rollover() {
+        let key = MasterKey::random();
+        let keys = key.session();
+        let mut rx = SrtpReceiver::new(&key);
+        for ssrc in 0..MAX_STREAMS as u32 + 50 {
+            assert!(deliver(&mut rx, &keys, ssrc, 100, 0).is_some());
+        }
+        assert_eq!(rx.streams.len(), MAX_STREAMS, "the table stays bounded");
+        let late = 0xfeed_0001;
+        for n in 0..40u64 {
+            assert!(
+                deliver(&mut rx, &keys, late, 65_520, n).is_some(),
+                "packet {n} of a late stream, across its wrap"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_table_drops_the_longest_silent_stream_not_an_active_one() {
+        let key = MasterKey::random();
+        let keys = key.session();
+        let mut rx = SrtpReceiver::new(&key);
+        // A long call that has already wrapped once, then goes on sending while the table fills.
+        let call = 0xca11_0001;
+        for n in 0..20u64 {
+            assert!(deliver(&mut rx, &keys, call, 65_530, n).is_some());
+        }
+        for ssrc in 0..MAX_STREAMS as u32 * 2 {
+            assert!(deliver(&mut rx, &keys, ssrc, 0, 0).is_some());
+            if ssrc % 512 == 0 {
+                let n = 20 + (ssrc / 512) as u64;
+                assert!(deliver(&mut rx, &keys, call, 65_530, n).is_some());
+            }
+        }
+        assert_eq!(rx.streams.len(), MAX_STREAMS);
+        assert!(rx.streams.contains_key(&call), "the active call is kept");
+        assert!(
+            !rx.streams.contains_key(&0),
+            "the oldest idle stream is gone"
+        );
+        assert!(
+            deliver(&mut rx, &keys, call, 65_530, 60).is_some(),
+            "still authentic after the wrap"
+        );
     }
 
     #[test]

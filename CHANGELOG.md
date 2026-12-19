@@ -5,6 +5,9 @@
 Added
 * `--video-ease-in <time>` (`ease_in_ms` in a script): spread the packets of the first video frame evenly over that time instead of sending them back to back. Off by default. For paths that drop a new stream which opens with a large burst of full-size packets; every later frame is sent as before.
 
+Fixed
+* SRTP receiver: a stream that arrived after the receiver had seen 4,096 streams got no rollover state, so every packet failed authentication once its 16-bit sequence number wrapped (about 22 minutes into a 50 packets-per-second voice flow) and the flow read as 100% loss until it was restarted. A receiver left running for days reached that point. A full table now makes room by dropping the stream that has been silent longest.
+
 ## 0.2.1
 
 Added
