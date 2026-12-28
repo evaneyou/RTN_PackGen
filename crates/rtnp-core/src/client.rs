@@ -304,7 +304,7 @@ async fn interval_tick(
             let done = d_replies + d_failed;
             (
                 Some(d_failed),
-                (done > 0).then(|| d_failed as f64 * 100.0 / done as f64),
+                (done > 0).then_some(d_failed as f64 * 100.0 / done as f64),
             )
         } else if let Some(r) = &rx {
             window_loss(r, t.last_sent, t.last_rx, &mut t.carried_lost)
